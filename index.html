@@ -809,6 +809,9 @@
 
         let authenticatedCreator = null; // Stores logged-in creator username
         let selectedMood = '👻';
+        let inboxPollTimer = null;
+        let seenMessageIdsByUser = {};
+        let hasSeededSeenIds = {};
 
         const SPICY_PROMPTS = [
             "Sach batana, mere bare mein tumhara pehla impression kya tha? 👀",
@@ -833,17 +836,66 @@
         /* --------------------------------------------------------------------------
            2. FIREBASE REALTIME DATABASE REST (.json) + LOCALSTORAGE FALLBACK
            -------------------------------------------------------------------------- */
+        function mergeMessagesCache(user, serverObj) {
+            const localKey = `ghostdrop_rtdb_messages/${user}`;
+            let cachedObj = {};
+            try {
+                const raw = localStorage.getItem(localKey);
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === 'object') cachedObj = parsed;
+                }
+            } catch (_) {
+                cachedObj = {};
+            }
+
+            // Server is authoritative when available; preserve offline-queued messages if not yet synced
+            const merged = {};
+            if (serverObj && typeof serverObj === 'object') {
+                for (const [id, val] of Object.entries(serverObj)) {
+                    if (val && typeof val === 'object') {
+                        merged[id] = { ...val, id: val.id || id };
+                    }
+                }
+            }
+            for (const [id, val] of Object.entries(cachedObj)) {
+                if (val && typeof val === 'object' && !merged[id] && val._offlinePending) {
+                    merged[id] = { ...val, id: val.id || id };
+                }
+            }
+
+            try {
+                localStorage.setItem(localKey, JSON.stringify(merged));
+            } catch (_) {}
+            return Object.keys(merged).length > 0 ? merged : null;
+        }
+
         async function rtdbGet(path) {
             const localKey = `ghostdrop_rtdb_${path}`;
             try {
                 const res = await fetch(`${FIREBASE_DB_URL}/${path}.json`, { cache: 'no-store' });
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
+
+                if (path.startsWith('messages/')) {
+                    const userKey = path.split('/')[1];
+                    return mergeMessagesCache(userKey, data);
+                }
+
                 if (data !== null && data !== undefined) {
                     localStorage.setItem(localKey, JSON.stringify(data));
                 }
                 return data;
             } catch (err) {
+                if (path.startsWith('messages/')) {
+                    const userKey = path.split('/')[1];
+                    try {
+                        const raw = localStorage.getItem(localKey);
+                        return raw ? JSON.parse(raw) : null;
+                    } catch (_) {
+                        return null;
+                    }
+                }
                 const cached = localStorage.getItem(localKey);
                 return cached ? JSON.parse(cached) : null;
             }
@@ -851,7 +903,24 @@
 
         async function rtdbSet(path, payload) {
             const localKey = `ghostdrop_rtdb_${path}`;
-            localStorage.setItem(localKey, JSON.stringify(payload));
+            const isSingleMessage = /^messages\/[^/]+\/[^/]+$/.test(path);
+
+            try {
+                if (isSingleMessage) {
+                    const [, userKey, msgId] = path.split('/');
+                    const cachePath = `messages/${userKey}`;
+                    let cacheObj = {};
+                    try {
+                        const raw = localStorage.getItem(`ghostdrop_rtdb_${cachePath}`);
+                        if (raw) cacheObj = JSON.parse(raw) || {};
+                    } catch (_) {}
+                    cacheObj[msgId] = { ...payload, _offlinePending: true };
+                    localStorage.setItem(`ghostdrop_rtdb_${cachePath}`, JSON.stringify(cacheObj));
+                } else {
+                    localStorage.setItem(localKey, JSON.stringify(payload));
+                }
+            } catch (_) {}
+
             try {
                 const res = await fetch(`${FIREBASE_DB_URL}/${path}.json`, {
                     method: 'PUT',
@@ -859,23 +928,51 @@
                     body: JSON.stringify(payload)
                 });
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                return await res.json();
+                const saved = await res.json();
+
+                if (isSingleMessage) {
+                    const [, userKey, msgId] = path.split('/');
+                    const cachePath = `messages/${userKey}`;
+                    try {
+                        const raw = localStorage.getItem(`ghostdrop_rtdb_${cachePath}`);
+                        const cacheObj = raw ? JSON.parse(raw) : {};
+                        if (cacheObj[msgId]) {
+                            delete cacheObj[msgId]._offlinePending;
+                            localStorage.setItem(`ghostdrop_rtdb_${cachePath}`, JSON.stringify(cacheObj));
+                        }
+                    } catch (_) {}
+                }
+                return saved;
             } catch (err) {
                 return payload;
             }
         }
 
         async function rtdbDelete(path) {
-            const localKey = `ghostdrop_rtdb_${path}`;
-            localStorage.removeItem(localKey);
+            const isSingleMessage = /^messages\/[^/]+\/[^/]+$/.test(path);
+            if (isSingleMessage) {
+                const [, userKey, msgId] = path.split('/');
+                const cachePath = `messages/${userKey}`;
+                try {
+                    const raw = localStorage.getItem(`ghostdrop_rtdb_${cachePath}`);
+                    if (raw) {
+                        const cacheObj = JSON.parse(raw);
+                        delete cacheObj[msgId];
+                        localStorage.setItem(`ghostdrop_rtdb_${cachePath}`, JSON.stringify(cacheObj));
+                    }
+                } catch (_) {}
+            } else {
+                localStorage.removeItem(`ghostdrop_rtdb_${path}`);
+            }
+
             try {
                 await fetch(`${FIREBASE_DB_URL}/${path}.json`, { method: 'DELETE' });
             } catch (err) {
-                // Fallback already cleared locally
+                // Local cache already updated
             }
         }
 
-        // Automatically initialize users/zain and messages/zain if missing
+        // Ensure default creator account exists without creating any fake or welcome messages
         async function ensureDefaultCreatorInitialized() {
             const defaultUser = SUBSCRIPTION_CONFIG.defaultHandle;
             const existingUser = await rtdbGet(`users/${defaultUser}`);
@@ -885,17 +982,6 @@
                     password: SUBSCRIPTION_CONFIG.defaultPassword,
                     createdAt: Date.now(),
                     plan: 'starter'
-                });
-            }
-
-            const existingMessages = await rtdbGet(`messages/${defaultUser}`);
-            if (!existingMessages) {
-                const welcomeMsgId = 'welcome_note';
-                await rtdbSet(`messages/${defaultUser}/${welcomeMsgId}`, {
-                    id: welcomeMsgId,
-                    mood: '👻',
-                    text: 'Welcome to your GhostDrop inbox! Share your ?u= link to start receiving anonymous messages.',
-                    createdAt: Date.now()
                 });
             }
         }
@@ -919,7 +1005,11 @@
             syncPublicHandleLabels();
 
             if (viewName === 'dashboard' && authenticatedCreator) {
+                requestBrowserNotificationPermissionOnce();
                 renderCreatorDashboard(authenticatedCreator);
+                startInboxPolling(authenticatedCreator);
+            } else {
+                stopInboxPolling();
             }
 
             window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1064,7 +1154,6 @@
                 document.getElementById('creator-login-form').reset();
                 closeAuthModal();
                 switchView('dashboard');
-                showToast(`Welcome back, @${username}!`);
             } else {
                 showToast('Invalid username or password.');
             }
@@ -1094,16 +1183,6 @@
                 plan: 'creator'
             });
 
-            const existingMsgs = await rtdbGet(`messages/${newUser}`);
-            if (!existingMsgs) {
-                await rtdbSet(`messages/${newUser}/welcome`, {
-                    id: 'welcome',
-                    mood: '🚀',
-                    text: `Your GhostDrop page @${newUser} is live! Share your link to collect secret messages.`,
-                    createdAt: Date.now()
-                });
-            }
-
             const shareLink = getBaseShareUrl(newUser);
             const snippet =
                 `Your GhostDrop Creator Page is LIVE! 👻🔥\n` +
@@ -1126,28 +1205,100 @@
         }
 
         function logoutCreator() {
+            stopInboxPolling();
             authenticatedCreator = null;
             switchView('landing');
-            showToast('Logged out.');
         }
 
         /* --------------------------------------------------------------------------
-           7. LIVE CREATOR DASHBOARD (READ / DELETE / SHARE LINK / 9:16 STORY CARD)
+           7. LIVE CREATOR DASHBOARD & REAL-TIME NEW MESSAGE NOTIFICATIONS
            -------------------------------------------------------------------------- */
         let currentDashboardMessages = [];
+
+        function playNotificationChime() {
+            try {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (!AudioCtx) return;
+                const ctx = new AudioCtx();
+                if (ctx.state === 'suspended') {
+                    ctx.resume().catch(() => {});
+                }
+                const now = ctx.currentTime;
+                const notes = [659.25, 880]; // E5 -> A5 soft chime
+                notes.forEach((freq, idx) => {
+                    const osc = ctx.createOscillator();
+                    const gain = ctx.createGain();
+                    osc.type = 'sine';
+                    osc.frequency.setValueAtTime(freq, now + idx * 0.11);
+                    gain.gain.setValueAtTime(0.001, now + idx * 0.11);
+                    gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.11 + 0.02);
+                    gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.28);
+                    osc.connect(gain);
+                    gain.connect(ctx.destination);
+                    osc.start(now + idx * 0.11);
+                    osc.stop(now + idx * 0.11 + 0.3);
+                });
+                setTimeout(() => {
+                    ctx.close().catch(() => {});
+                }, 700);
+            } catch (_) {
+                // Safe no-op if audio blocked
+            }
+        }
+
+        function requestBrowserNotificationPermissionOnce() {
+            try {
+                if ('Notification' in window && Notification.permission === 'default') {
+                    Notification.requestPermission().catch(() => {});
+                }
+            } catch (_) {}
+        }
+
+        function triggerSystemBrowserNotification(username, msg) {
+            try {
+                if ('Notification' in window && Notification.permission === 'granted') {
+                    const preview = (msg.text || '').length > 90
+                        ? `${msg.text.slice(0, 90)}...`
+                        : (msg.text || 'New anonymous message');
+                    new Notification(`GhostDrop • New message for @${username}`, {
+                        body: `${msg.mood || '👻'} "${preview}"`,
+                        tag: `ghostdrop-${msg.id}`
+                    });
+                }
+            } catch (_) {}
+        }
+
+        function startInboxPolling(username) {
+            stopInboxPolling();
+            inboxPollTimer = setInterval(() => {
+                if (authenticatedCreator && authenticatedCreator === username) {
+                    refreshAuthenticatedInbox({ silentSync: true });
+                }
+            }, 4500);
+        }
+
+        function stopInboxPolling() {
+            if (inboxPollTimer) {
+                clearInterval(inboxPollTimer);
+                inboxPollTimer = null;
+            }
+        }
 
         async function renderCreatorDashboard(username) {
             document.getElementById('dash-owner-title').textContent = `@${username}'s Inbox`;
             document.getElementById('share-link-input').value = getBaseShareUrl(username);
-            await refreshAuthenticatedInbox();
+            await refreshAuthenticatedInbox({ initialLoad: true });
         }
 
-        async function refreshAuthenticatedInbox() {
+        async function refreshAuthenticatedInbox(options = {}) {
             if (!authenticatedCreator) return;
+            const user = authenticatedCreator;
             const statusEl = document.getElementById('dash-sync-status');
-            statusEl.textContent = '↻ Syncing...';
+            if (!options.silentSync) {
+                statusEl.textContent = '↻ Syncing...';
+            }
 
-            const rawObj = await rtdbGet(`messages/${authenticatedCreator}`);
+            const rawObj = await rtdbGet(`messages/${user}`);
             const list = rawObj && typeof rawObj === 'object'
                 ? Object.entries(rawObj).map(([key, val]) => ({ ...val, id: val.id || key }))
                 : [];
@@ -1155,61 +1306,91 @@
             list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
             currentDashboardMessages = list;
 
+            if (!seenMessageIdsByUser[user]) {
+                seenMessageIdsByUser[user] = new Set();
+            }
+            const seenSet = seenMessageIdsByUser[user];
+
+            const newlyArrived = [];
+            if (!hasSeededSeenIds[user]) {
+                // Seed existing messages on initial load so old messages don't fire false alerts
+                list.forEach(item => seenSet.add(item.id));
+                hasSeededSeenIds[user] = true;
+            } else {
+                list.forEach(item => {
+                    if (!seenSet.has(item.id)) {
+                        seenSet.add(item.id);
+                        newlyArrived.push(item);
+                    }
+                });
+            }
+
             document.getElementById('total-msg-count').textContent = list.length;
-            statusEl.textContent = '● Cloud Synced';
+            statusEl.textContent = '● Live Sync (4.5s)';
 
             const listEl = document.getElementById('inbox-messages-list');
             if (list.length === 0) {
                 listEl.innerHTML = `
                     <div class="pop-card rounded-2xl p-8 text-center text-zinc-400 space-y-2">
                         <div class="text-4xl">👻</div>
-                        <p class="text-sm">No messages yet. Share your link to start receiving secret notes.</p>
+                        <p class="text-sm font-semibold text-zinc-200">Your inbox is empty</p>
+                        <p class="text-xs text-zinc-400">Share your link so visitors can send anonymous messages. Nothing is added automatically.</p>
                     </div>
                 `;
-                return;
-            }
-
-            listEl.innerHTML = list.map(msg => `
-                <div class="pop-card rounded-2xl p-5 border border-white/15 hover:border-neonpink/50 transition-all space-y-4">
-                    <div class="flex items-center justify-between">
-                        <div class="flex items-center gap-2.5">
-                            <span class="w-9 h-9 rounded-xl bg-white/10 flex items-center justify-center text-lg">${escapeHTML(msg.mood || '👻')}</span>
-                            <div>
-                                <span class="text-xs font-bold text-white block">Anonymous Sender</span>
-                                <span class="text-[11px] font-mono text-zinc-400">${formatTimestamp(msg.createdAt)}</span>
+            } else {
+                listEl.innerHTML = list.map(msg => `
+                    <div class="pop-card rounded-2xl p-5 border border-white/15 hover:border-neonpink/50 transition-all space-y-4">
+                        <div class="flex items-center justify-between">
+                            <div class="flex items-center gap-2.5">
+                                <span class="w-9 h-9 rounded-xl bg-white/10 flex items-center justify-center text-lg">${escapeHTML(msg.mood || '👻')}</span>
+                                <div>
+                                    <span class="text-xs font-bold text-white block">Anonymous Sender</span>
+                                    <span class="text-[11px] font-mono text-zinc-400">${formatTimestamp(msg.createdAt)}</span>
+                                </div>
                             </div>
+
+                            <button 
+                                type="button"
+                                onclick="deleteCreatorMessage('${escapeHTML(msg.id)}')" 
+                                title="Delete Message" 
+                                class="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 border border-white/10 text-zinc-400 hover:text-red-300 text-xs transition-colors cursor-pointer">
+                                🗑️ Delete
+                            </button>
                         </div>
 
-                        <button 
-                            type="button"
-                            onclick="deleteCreatorMessage('${escapeHTML(msg.id)}')" 
-                            title="Delete Message" 
-                            class="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 border border-white/10 text-zinc-400 hover:text-red-300 text-xs transition-colors cursor-pointer">
-                            🗑️ Delete
-                        </button>
-                    </div>
+                        <p class="text-white text-base font-medium leading-relaxed bg-void/70 p-4 rounded-xl border border-white/10">
+                            "${escapeHTML(msg.text)}"
+                        </p>
 
-                    <p class="text-white text-base font-medium leading-relaxed bg-void/70 p-4 rounded-xl border border-white/10">
-                        "${escapeHTML(msg.text)}"
-                    </p>
-
-                    <div class="flex items-center justify-end">
-                        <button 
-                            type="button"
-                            onclick="downloadStoryCard9x16('${escapeHTML(msg.id)}')" 
-                            class="px-4 py-2.5 rounded-xl bg-gradient-to-r from-neonpurple to-neonpink text-white font-bold text-xs flex items-center gap-2 shadow-md hover:opacity-95 active:scale-95 transition-all cursor-pointer">
-                            <span>📸 Download 9:16 Story Card</span>
-                        </button>
+                        <div class="flex items-center justify-end">
+                            <button 
+                                type="button"
+                                onclick="downloadStoryCard9x16('${escapeHTML(msg.id)}')" 
+                                class="px-4 py-2.5 rounded-xl bg-gradient-to-r from-neonpurple to-neonpink text-white font-bold text-xs flex items-center gap-2 shadow-md hover:opacity-95 active:scale-95 transition-all cursor-pointer">
+                                <span>📸 Download 9:16 Story Card</span>
+                            </button>
+                        </div>
                     </div>
-                </div>
-            `).join('');
+                `).join('');
+            }
+
+            if (newlyArrived.length > 0) {
+                playNotificationChime();
+                newlyArrived.forEach(newMsg => {
+                    showToast(`🔔 New anonymous message ${newMsg.mood || '👻'}: "${newMsg.text}"`);
+                    triggerSystemBrowserNotification(user, newMsg);
+                });
+            }
         }
 
         async function deleteCreatorMessage(msgId) {
             if (!authenticatedCreator) return;
+            if (seenMessageIdsByUser[authenticatedCreator]) {
+                seenMessageIdsByUser[authenticatedCreator].delete(msgId);
+            }
             await rtdbDelete(`messages/${authenticatedCreator}/${msgId}`);
-            await refreshAuthenticatedInbox();
-            showToast('Message deleted.');
+            await refreshAuthenticatedInbox({ silentSync: true });
+            showToast('Message permanently deleted.');
         }
 
         function copyShareLink() {
