@@ -640,6 +640,15 @@
                                 📋 Copy Link
                             </button>
                         </div>
+
+                        <div class="pt-1">
+                            <button 
+                                type="button"
+                                onclick="downloadMessagePromoImage()" 
+                                class="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-neonpink via-neonpurple to-neonorange text-white font-bold text-xs uppercase tracking-wider shadow-md hover:opacity-95 active:scale-95 transition-all flex items-center justify-center gap-2 cursor-pointer">
+                                <span>🖼️ Download "Mujhe Message Karo" Image (PNG)</span>
+                            </button>
+                        </div>
                     </div>
 
                     <!-- Inbox Count & Refresh Bar -->
@@ -1399,6 +1408,99 @@
             input.setSelectionRange(0, 99999);
             document.execCommand('copy');
             showToast('Shareable link copied!');
+        }
+
+        // Generates a clean 1080x1920 PNG inviting followers to send an anonymous message
+        function downloadMessagePromoImage() {
+            const handle = authenticatedCreator || targetHandle;
+            const canvas = document.getElementById('story-export-canvas');
+            const ctx = canvas.getContext('2d');
+            const W = 1080;
+            const H = 1920;
+
+            const bgGrad = ctx.createLinearGradient(0, 0, W, H);
+            bgGrad.addColorStop(0, '#07060e');
+            bgGrad.addColorStop(0.5, '#1d0d38');
+            bgGrad.addColorStop(1, '#ff2e93');
+            ctx.fillStyle = bgGrad;
+            ctx.fillRect(0, 0, W, H);
+
+            ctx.save();
+            ctx.globalAlpha = 0.2;
+            ctx.fillStyle = '#00f5d4';
+            ctx.beginPath();
+            ctx.arc(200, 360, 230, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.fillStyle = '#fee440';
+            ctx.beginPath();
+            ctx.arc(880, 1540, 250, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 46px sans-serif';
+            ctx.fillText('GHOSTDROP  👻', W / 2, 250);
+
+            ctx.fillStyle = '#00f5d4';
+            ctx.font = 'bold 34px monospace';
+            ctx.fillText(`@${handle}`, W / 2, 315);
+
+            const cardX = 85;
+            const cardY = 450;
+            const cardW = 910;
+            const cardH = 960;
+            const cardR = 56;
+
+            ctx.fillStyle = '#121024';
+            drawRoundedRect(ctx, cardX, cardY, cardW, cardH, cardR);
+
+            ctx.strokeStyle = '#ff2e93';
+            ctx.lineWidth = 6;
+            ctx.beginPath();
+            ctx.roundRect(cardX, cardY, cardW, cardH, cardR);
+            ctx.stroke();
+
+            ctx.fillStyle = '#fee440';
+            ctx.font = 'bold 64px sans-serif';
+            ctx.fillText('MUJHE MESSAGE KARO', W / 2, cardY + 230);
+
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 46px sans-serif';
+            drawWrappedCenteredText(
+                ctx,
+                'Koi bhi secret baat, confession ya sawal bina naam bataye bhejo! 🤫🔥',
+                W / 2,
+                cardY + 380,
+                cardW - 120,
+                68
+            );
+
+            // Pill CTA inside card
+            const pillW = 680;
+            const pillH = 120;
+            const pillX = (W - pillW) / 2;
+            const pillY = cardY + 710;
+            const pillGrad = ctx.createLinearGradient(pillX, pillY, pillX + pillW, pillY + pillH);
+            pillGrad.addColorStop(0, '#ff2e93');
+            pillGrad.addColorStop(1, '#ff6b35');
+            ctx.fillStyle = pillGrad;
+            drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 60);
+
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 38px sans-serif';
+            ctx.fillText('SEND UNKNOWN MESSAGE 💌', W / 2, pillY + 74);
+
+            ctx.fillStyle = '#00f5d4';
+            ctx.font = 'bold 30px monospace';
+            ctx.fillText(getBaseShareUrl(handle), W / 2, 1580);
+
+            const link = document.createElement('a');
+            link.download = `ghostdrop-${handle}-mujhe-message-karo.png`;
+            link.href = canvas.toDataURL('image/png');
+            link.click();
+            showToast('"Mujhe Message Karo" PNG image downloaded! 🖼️');
         }
 
         /* --------------------------------------------------------------------------
